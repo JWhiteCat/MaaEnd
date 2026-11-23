@@ -319,7 +319,7 @@ double polyline_length(const navmesh::WorldPath& path)
 
 constexpr size_t kNoTower = std::numeric_limits<size_t>::max();
 
-// 中段架子到索线的三维垂距在此以内时, 这条直索只算不确定边
+// 中段架子到索线的三维垂距在此以内时, 这条直索算被它拦下
 constexpr double kRopeInterceptLateralWu = 15.0;
 
 // 中段架子与索线的竖直落差超过此值时不算拦路
@@ -354,12 +354,20 @@ struct RopeCandidate
     std::vector<NavmeshAirLine> lines;
 };
 
-// certain 是 all 的子集, 要求中段无拦路架且有一组连线不撞实体, 任一条不成立只降档不删边
+struct InterceptedHop
+{
+    size_t to = 0;
+    size_t interceptor = 0;
+    double lateral = 0.0;
+};
+
+// certain 是 all 的子集, 要求有一组连线不撞实体, 不成立只降档不删边
 struct ZipLinkGraph
 {
     std::vector<std::vector<size_t>> all;
     std::vector<std::vector<size_t>> certain;
-    // 没被拦路架拦下、还要问遮挡体才能进 certain 的边
+    std::vector<std::vector<InterceptedHop>> intercepted;
+    // 还要问遮挡体才能进 certain 的边
     std::vector<RopeCandidate> ropes;
 };
 
@@ -374,8 +382,8 @@ void drop_edge(std::vector<std::vector<size_t>>* links, size_t a, size_t b)
     erase_target(&(*links)[b], a);
 }
 
-// 返回拦路架到索线的垂距, nodes 须已做过通电筛选
-std::optional<double> rope_intercepted(
+// 返回拦路架和它到索线的垂距, nodes 须已做过通电筛选
+std::optional<InterceptedHop> rope_intercepted(
     const std::vector<zipline::ZiplineNode>& nodes,
     const std::vector<size_t>& node_record,
     size_t from,
@@ -419,7 +427,7 @@ std::optional<double> rope_intercepted(
         if (minimum_possible_world_span_squared(offset_x, offset_y, offset_z, footprints[from], footprints[k]) > limit * limit) {
             continue;
         }
-        return lateral;
+        return InterceptedHop { .to = to, .interceptor = k, .lateral = lateral };
     }
     return std::nullopt;
 }
@@ -434,7 +442,8 @@ ZipLinkGraph build_links(
     ZipLinkGraph graph;
     graph.all.resize(nodes.size());
     graph.certain.resize(nodes.size());
-    std::vector<double> demoted_lateral;
+    graph.intercepted.resize(nodes.size());
+    std::vector<double> intercepted_lateral;
     for (size_t i = 0; i < nodes.size(); ++i) {
         if (span_limit[i] <= 0.0) {
             continue;
@@ -471,15 +480,16 @@ ZipLinkGraph build_links(
             }
             graph.all[i].push_back(j);
             graph.all[j].push_back(i);
-            if (const std::optional<double> lateral = rope_intercepted(nodes, node_record, i, j, span_limit, footprints)) {
-                demoted_lateral.push_back(*lateral);
-                continue;
+            if (const std::optional<InterceptedHop> hop = rope_intercepted(nodes, node_record, i, j, span_limit, footprints)) {
+                intercepted_lateral.push_back(hop->lateral);
+                graph.intercepted[i].push_back(*hop);
+                graph.intercepted[j].push_back(InterceptedHop { .to = i, .interceptor = hop->interceptor, .lateral = hop->lateral });
             }
             graph.ropes.push_back(RopeCandidate { .a = i, .b = j, .lines = std::move(lines) });
         }
     }
-    if (!demoted_lateral.empty()) {
-        LogDebug << "ZiplineRoute: demoted the straight ropes intercepted by another tower." << VAR(demoted_lateral);
+    if (!intercepted_lateral.empty()) {
+        LogDebug << "ZiplineRoute: straight ropes intercepted by another tower." << VAR(intercepted_lateral);
     }
     return graph;
 }
@@ -488,6 +498,7 @@ ZipLinkGraph build_links(
 void solve_zip_chains(
     const std::vector<zipline::ZiplineNode>& nodes,
     const std::vector<std::vector<size_t>>& links,
+    const std::vector<std::vector<InterceptedHop>>& intercepted,
     const zipline::ZiplineCostModel& cost,
     size_t source,
     std::vector<double>* dist,
@@ -508,7 +519,10 @@ void solve_zip_chains(
         }
         for (const size_t next : links[at]) {
             // 代价用像素距离, 要和 navmesh 路径长度相加比较
-            const double hop = planar_distance(to_world(nodes[at]), to_world(nodes[next])) * cost.speed_ratio + cost.transfer_penalty;
+            double hop = planar_distance(to_world(nodes[at]), to_world(nodes[next])) * cost.speed_ratio + cost.transfer_penalty;
+            if (std::ranges::find(intercepted[at], next, &InterceptedHop::to) != intercepted[at].end()) {
+                hop += cost.transfer_penalty;
+            }
             if (reached_at + hop >= (*dist)[next]) {
                 continue;
             }
@@ -773,6 +787,23 @@ void walk_bounds(TowerSites* sites, const PlanInputs& in)
     }
 }
 
+bool linked(const std::vector<std::vector<size_t>>& links, size_t a, size_t b)
+{
+    return std::ranges::find(links[a], b) != links[a].end();
+}
+
+// 经拦路架换乘的两跳都确定时照两跳走, 被拦的直索不进 certain
+void drop_intercepted_beside_certain_transfer(ZipLinkGraph* graph)
+{
+    for (size_t from = 0; from < graph->intercepted.size(); ++from) {
+        for (const InterceptedHop& hop : graph->intercepted[from]) {
+            if (linked(graph->certain, from, hop.interceptor) && linked(graph->certain, hop.interceptor, hop.to)) {
+                drop_edge(&graph->certain, from, hop.to);
+            }
+        }
+    }
+}
+
 ZipLinkGraph build_rope_graph(const PlanInputs& in, const TowerSites& sites)
 {
     // 未登记的架子类型索长上限为 0, 不参与配对
@@ -814,6 +845,7 @@ ZipLinkGraph build_rope_graph(const PlanInputs& in, const TowerSites& sites)
     if (!demoted_first_hits.empty()) {
         LogDebug << "ZiplineRoute: demoted the ropes blocked by solids." << VAR(demoted_first_hits) << VAR(graph.ropes.size());
     }
+    drop_intercepted_beside_certain_transfer(&graph);
     return graph;
 }
 
@@ -902,8 +934,8 @@ std::vector<Candidate> collect_candidates(const PlanInputs& in, const TowerSites
             continue;
         }
 
-        solve_zip_chains(sites.nodes, graph.certain, in.cost, i, &certain_cost, &certain_prev);
-        solve_zip_chains(sites.nodes, graph.all, in.cost, i, &chain_cost, &chain_prev);
+        solve_zip_chains(sites.nodes, graph.certain, graph.intercepted, in.cost, i, &certain_cost, &certain_prev);
+        solve_zip_chains(sites.nodes, graph.all, graph.intercepted, in.cost, i, &chain_cost, &chain_prev);
         for (size_t j = 0; j < sites.nodes.size(); ++j) {
             if (j == i || sites.land_spots[j].empty()) {
                 continue;
@@ -1107,7 +1139,7 @@ ZiplineRoute assemble_route(const PlanInputs& in, const TowerSites& sites, const
     const std::vector<std::vector<size_t>>& links = picked.candidate.certain ? graph.certain : graph.all;
     std::vector<double> chain_cost;
     std::vector<size_t> chain_prev;
-    solve_zip_chains(sites.nodes, links, in.cost, picked.candidate.mount, &chain_cost, &chain_prev);
+    solve_zip_chains(sites.nodes, links, graph.intercepted, in.cost, picked.candidate.mount, &chain_cost, &chain_prev);
     std::vector<size_t> chain;
     for (size_t at = picked.candidate.dismount; at != kNoTower; at = chain_prev[at]) {
         chain.push_back(at);
@@ -1121,6 +1153,12 @@ ZiplineRoute assemble_route(const PlanInputs& in, const TowerSites& sites, const
                 if (other != chain[hop + 1]) {
                     alternates.push_back(sites.nodes[other]);
                 }
+            }
+            // 直索会停在拦路架上, 认得它才能就地重规划
+            const std::vector<InterceptedHop>& intercepted = graph.intercepted[chain[hop]];
+            const auto stop = std::ranges::find(intercepted, chain[hop + 1], &InterceptedHop::to);
+            if (stop != intercepted.end()) {
+                alternates.push_back(sites.nodes[stop->interceptor]);
             }
             route.hop_alternates.push_back(std::move(alternates));
         }
