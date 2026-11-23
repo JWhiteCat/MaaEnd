@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -53,19 +52,6 @@ double away_side_cap_deg(const std::vector<double>& neighbor_offsets_deg, double
 double distance_wu(const NaviPosition& a, const NaviPosition& b)
 {
     return std::hypot(a.x - b.x, a.y - b.y);
-}
-
-std::optional<ZiplineNodeRef> previous_wrong_tower(const std::vector<ZiplineLaunch>& launches)
-{
-    if (launches.size() < 2) {
-        return std::nullopt;
-    }
-    for (auto it = std::next(launches.rbegin()); it != launches.rend(); ++it) {
-        if (it->result == LandingClass::AtOther || it->result == LandingClass::AtStrayTower) {
-            return it->reached;
-        }
-    }
-    return std::nullopt;
 }
 
 const char* stage_name(ZiplineStage stage)
@@ -209,7 +195,7 @@ std::vector<double> neighbor_offsets_deg(const ZiplineRide& ride)
     return offsets;
 }
 
-double first_shot_aim_bias_deg(const ZiplineRide& ride)
+double neighbor_aim_bias_deg(const ZiplineRide& ride)
 {
     const std::vector<double> offsets = neighbor_offsets_deg(ride);
     const auto nearest = std::ranges::min_element(offsets, {}, [](double offset) { return std::abs(offset); });
@@ -220,16 +206,30 @@ double first_shot_aim_bias_deg(const ZiplineRide& ride)
     return away * std::min(kZiplineAimBiasStepDeg, away_side_cap_deg(offsets, away));
 }
 
-double escalated_aim_bias_deg(const ZiplineRide& ride, double wrong_bearing_deg)
+double escalated_aim_bias_deg(const ZiplineRide& ride, double bias_deg, double wrong_bearing_deg)
 {
     const double offset = NormalizeAngle(wrong_bearing_deg - bearing_deg(ride.plan.mount, ride.plan.landing));
     if (offset == 0.0) {
-        return ride.aim_bias_deg;
+        return bias_deg;
     }
-    const bool overshot = offset * ride.aim_bias_deg > 0.0;
-    const double away = overshot ? std::copysign(1.0, ride.aim_bias_deg) : std::copysign(1.0, -offset);
-    const double magnitude = overshot ? std::abs(ride.aim_bias_deg) / 2.0 : std::abs(ride.aim_bias_deg) + kZiplineAimBiasStepDeg;
+    const bool overshot = offset * bias_deg > 0.0;
+    const double away = overshot ? std::copysign(1.0, bias_deg) : std::copysign(1.0, -offset);
+    const double magnitude = overshot ? std::abs(bias_deg) / 2.0 : std::abs(bias_deg) + kZiplineAimBiasStepDeg;
     return away * std::min(magnitude, away_side_cap_deg(neighbor_offsets_deg(ride), away));
+}
+
+double first_shot_aim_bias_deg(const ZiplineRide& ride)
+{
+    double bias = neighbor_aim_bias_deg(ride);
+    for (const ZiplineHopRecord& record : ride.ledger) {
+        if (!SameTower(record.plan.mount, ride.plan.mount) || !SameTower(record.plan.landing, ride.plan.landing)) {
+            continue;
+        }
+        for (const double wrong_bearing : record.wrong_rope_bearings_deg) {
+            bias = escalated_aim_bias_deg(ride, bias, wrong_bearing);
+        }
+    }
+    return bias;
 }
 
 double residual_to_exit_aim(const ZiplineRide& ride)
@@ -348,11 +348,22 @@ StageResult on_at_target(ZiplineRide* ride, ZiplineIo* io, std::chrono::steady_c
     ++ride->hop_retry_count;
     ride->returning = false;
     ride->pitch_tier = 0;
-    ride->aim_bias_deg = escalated_aim_bias_deg(*ride, wrong_bearing);
+    ride->aim_bias_deg = escalated_aim_bias_deg(*ride, ride->aim_bias_deg, wrong_bearing);
     LogInfo << "zipline/aim/bias_escalated" << VAR(wrong_bearing) << VAR_AS(aim_bias_deg_, ride->aim_bias_deg)
             << VAR_AS(hop_retry_count_, ride->hop_retry_count);
     enter_stage(ride, ZiplineStage::OnTower, now);
     return {};
+}
+
+bool landed_wrong_before(const ZiplineRide& ride)
+{
+    if (!ride.record.wrong_rope_bearings_deg.empty()) {
+        return true;
+    }
+    return std::ranges::any_of(ride.ledger, [&ride](const ZiplineHopRecord& record) {
+        return SameTower(record.plan.mount, ride.plan.mount) && SameTower(record.plan.landing, ride.plan.landing)
+               && !record.wrong_rope_bearings_deg.empty();
+    });
 }
 
 StageResult
@@ -362,17 +373,12 @@ StageResult
         if (landing == LandingClass::AtStrayTower) {
             ride->discovered_towers.push_back(reached);
         }
-        const std::optional<ZiplineNodeRef> previous = previous_wrong_tower(ride->record.launches);
-        if (previous && SameTower(*previous, reached)) {
-            ride->hop_retry_count = kZiplineHopRetryBudget;
-            LogInfo << "zipline/aim/same_wrong_tower" << VAR(reached.x) << VAR(reached.y)
-                    << VAR_AS(record_.launches.size(), ride->record.launches.size());
-        }
-        if (ride->hop_retry_count >= kZiplineHopRetryBudget) {
+        if (landing == LandingClass::AtOther || ride->hop_retry_count >= kZiplineHopRetryBudget) {
+            const HopOutcome outcome = landed_wrong_before(*ride) ? HopOutcome::WrongRope : HopOutcome::Rerouted;
             ride->record.wrong_rope_bearings_deg.push_back(bearing_deg(ride->plan.mount, reached));
             LogInfo << "zipline/aim/park_on_wrong_tower" << VAR(reached.x) << VAR(reached.y)
                     << VAR_AS(hop_retry_count_, ride->hop_retry_count);
-            commit_record(ride, HopOutcome::WrongRope, now);
+            commit_record(ride, outcome, now);
             return park_for_replan(ride, reached, now);
         }
         ride->origin = reached;

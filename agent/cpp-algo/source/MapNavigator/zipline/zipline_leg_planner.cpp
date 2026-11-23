@@ -1117,7 +1117,7 @@ ZiplineRoute assemble_route(const PlanInputs& in, const TowerSites& sites, const
         route.towers.push_back(sites.nodes[chain[hop]]);
         if (hop + 1 < chain.size()) {
             std::vector<zipline::ZiplineNode> alternates;
-            for (const size_t other : links[chain[hop]]) {
+            for (const size_t other : graph.all[chain[hop]]) {
                 if (other != chain[hop + 1]) {
                     alternates.push_back(sites.nodes[other]);
                 }

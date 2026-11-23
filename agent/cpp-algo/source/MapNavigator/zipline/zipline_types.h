@@ -74,13 +74,14 @@ struct ZiplineLaunch
 enum class HopOutcome
 {
     Completed,
-    WrongRope,   // 滑错过, 滑回后重试仍没到
+    WrongRope,   // 落到了别的架子上
     NoLaunch,    // 逐档俯仰都发射过仍未起滑, 索被挡或未通电
     NotMounted,  // 按键后没上架, 索和架子都不判死
     Unboardable, // 每个站位都没出提示, 不再当上索点
     Lost,        // 落地定位一直对不上
     Dismounted,  // 主动下索交给恢复
     AimFailed,   // 在架上瞄不准放弃
+    Rerouted,    // 头一次落到认得的别的架子, 就地重规划
 };
 
 struct ZiplineHopRecord
