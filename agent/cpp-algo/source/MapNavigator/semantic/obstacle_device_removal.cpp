@@ -111,6 +111,10 @@ DeviceRemovalOutcome TryRemoveDevice(Navigator* nav, const RouteMeasurement& rou
     }
 
     if (!capture_fix_after_device_move(nav)) {
+        if (nav->position_provider->last_capture_minimap_absent) {
+            LogWarn << "Blocking-device handling left a screen over the minimap.";
+            return DeviceRemovalOutcome::UnknownUi;
+        }
         // 旧定位会让随后的跳跃从旧点量位移, 误报已脱困
         LogWarn << "Dynamic recovery waiting for a local tracking fix after the device move.";
         SleepFor(kTargetTickMs);
